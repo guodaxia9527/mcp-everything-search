@@ -2,6 +2,7 @@ import sys
 import json
 import subprocess
 import os
+import ntpath
 import logging
 import shlex
 import ctypes
@@ -79,6 +80,12 @@ DEFAULT_SEARCH_LIMIT = 20
 STATS_SCAN_LIMIT = 200_000
 
 
+class EverythingQueryError(RuntimeError):
+    def __init__(self, sdk_error=None):
+        super().__init__("Everything SDK query failed.")
+        self.sdk_error = sdk_error
+
+
 class EverythingSDK:
     def __init__(self, possible_dll_paths):
         self.lib = None
@@ -90,6 +97,7 @@ class EverythingSDK:
                     logging.info(f"Loaded SDK from: {path}")
                     break
                 except Exception as e:
+                    self.lib = None
                     logging.error(f"Failed to load DLL from {path}: {str(e)}")
         if not self.lib:
             logging.error("Everything64.dll not found.")
@@ -101,6 +109,7 @@ class EverythingSDK:
         self.lib.Everything_QueryW.argtypes = [ctypes.c_bool]
         self.lib.Everything_QueryW.restype = ctypes.c_bool
         self.lib.Everything_GetNumResults.restype = ctypes.c_uint32
+        self.lib.Everything_GetTotResults.restype = ctypes.c_uint32
         self.lib.Everything_GetResultFullPathNameW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_uint32]
         self.lib.Everything_GetResultSize.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64)]
         self.lib.Everything_GetResultSize.restype = ctypes.c_bool
@@ -150,22 +159,26 @@ class EverythingSDK:
     def query_raw(self, search_text, sort_type=None,
                   request_flags=EVERYTHING_REQUEST_FULL_PATH_AND_FILE_NAME,
                   max_results=None):
+        """Return (visible rows, total index matches), or raise on failure."""
         if not self.is_available():
-            return 0
-        self.lib.Everything_SetSearchW(search_text)
-        self.lib.Everything_SetRequestFlags(request_flags)
-        if sort_type:
-            self.lib.Everything_SetSort(sort_type)
-        # [BUGFIX] Everything SDK is stateful: SetMax persists across queries.
-        # A previous search with max_results=20 silently caps subsequent stats
-        # queries. Always set explicitly: requested limit, or 0xFFFFFFFF to reset.
+            raise EverythingQueryError()
         try:
+            self.lib.Everything_SetSearchW(search_text)
+            self.lib.Everything_SetRequestFlags(request_flags)
+            self.lib.Everything_SetSort(sort_type or EVERYTHING_SORT_NAME_ASCENDING)
+            self.lib.Everything_SetOffset(0)
             self.lib.Everything_SetMax(max_results if max_results is not None else 0xFFFFFFFF)
-        except Exception:
-            pass
-        if not self.lib.Everything_QueryW(True):
-            return 0
-        return self.lib.Everything_GetNumResults()
+            if not self.lib.Everything_QueryW(True):
+                raise EverythingQueryError(self.lib.Everything_GetLastError())
+            visible = self.lib.Everything_GetNumResults()
+            total = self.lib.Everything_GetTotResults()
+            if total < visible:
+                raise EverythingQueryError(self.lib.Everything_GetLastError())
+            return visible, total
+        except EverythingQueryError:
+            raise
+        except Exception as exc:
+            raise EverythingQueryError() from exc
 
 
 sdk = EverythingSDK(DLL_PATHS)
@@ -202,16 +215,25 @@ def ok(data):
     return json.dumps({"status": "ok", **data}, ensure_ascii=False, indent=2)
 
 
-def err(message, hint=None):
+def err(message, hint=None, **details):
     """
     [OPT-STABILITY] Unified error envelope.
     Structured errors let any model parse failure reason reliably
     without regex-ing free text.
     """
-    payload = {"status": "error", "message": message}
+    payload = {"status": "error", "message": message, **details}
     if hint:
         payload["hint"] = hint
     return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def query_error(exc):
+    return err(
+        "Everything could not complete the query.",
+        hint="Check that Everything is running and its index is ready, then retry.",
+        code="everything_query_failed",
+        sdk_error=exc.sdk_error,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -316,10 +338,15 @@ def search_everything(args):
         if "folder:" in query_text or p["sort"] in [EVERYTHING_SORT_SIZE_ASCENDING, EVERYTHING_SORT_SIZE_DESCENDING]:
             p["flags"] |= EVERYTHING_REQUEST_FOLDER_SIZE
 
-    num_results = sdk.query_raw(query_text, sort_type=p["sort"],
-                                request_flags=p["flags"], max_results=p["limit"])
+    if type(p["limit"]) is not int or not 1 <= p["limit"] <= 0xFFFFFFFE:
+        return err("The search limit must be a positive integer.", code="invalid_limit")
+    try:
+        num_results, total = sdk.query_raw(query_text, sort_type=p["sort"],
+                                           request_flags=p["flags"], max_results=p["limit"])
+    except EverythingQueryError as exc:
+        return query_error(exc)
 
-    if num_results == 0:
+    if total == 0:
         return _handle_zero_results(args, query_text)
 
     results = _collect_results(num_results, p)
@@ -329,9 +356,9 @@ def search_everything(args):
     # counting_tip = explicit guidance so models never increase limit just to count
     payload = {
         "query": query_text,
-        "total_files_found": num_results,
+        "total_files_found": total,
         "results_returned": len(results),
-        "truncated": num_results > len(results),
+        "truncated": total > len(results),
         "counting_tip": (
             "Use 'total_files_found' for the exact file count. "
             "Do NOT increase 'limit' just to count — it wastes memory. "
@@ -358,26 +385,13 @@ def _handle_zero_results(args, query_text):
             hint="Verify the directory path before searching."
         )
 
-    if path_hint and ":" in path_hint:
-        drive = path_hint.split(":")[0] + ":"
-        if sdk.query_raw(f"folder:{drive}\\") == 0:
-            return err(
-                f"Drive {drive} is not indexed by Everything.",
-                hint="Add it in Everything Options → Indexes → NTFS/Folders."
-            )
-
     hints = []
     if "*" in query_text:
-        hints.append("Try removing wildcards — Everything uses fuzzy matching by default.")
-    if args.get("path") or args.get("extension"):
-        raw_name = args.get("filename", "") or args.get("query", "")
-        if raw_name and raw_name != "*":
-            alt_count = sdk.query_raw(raw_name.replace("*", ""))
-            if alt_count > 0:
-                hints.append(
-                    f"File exists elsewhere: unfiltered search found {alt_count} match(es). "
-                    "Try removing the path or extension filter."
-                )
+        hints.append("Try removing wildcards. Everything matches partial names by default.")
+    if path_hint:
+        hints.append("Check that this folder is indexed. To broaden the search, explicitly change the path filter.")
+    if args.get("extension"):
+        hints.append("Verify the requested extension.")
 
     return ok({
         "query": query_text,
@@ -421,83 +435,91 @@ def _collect_results(num_results, p):
 # ---------------------------------------------------------------------------
 
 def get_stats(query, group_by="directory", sort_by="count", limit=10):
+    if group_by not in ("directory", "extension") or sort_by not in ("count", "size"):
+        return err("Unsupported grouping or sort order.", code="invalid_stats_parameters")
+    if type(limit) is not int or limit < 1:
+        return err("The group limit must be a positive integer.", code="invalid_limit")
     if not sdk.ensure_engine(ENGINE_PATHS):
-        return err("Everything engine is not running.")
+        return err("Everything engine is not running.", code="everything_engine_unavailable")
 
+    # Folder entries are not files. Scope the file modifier over the entire
+    # raw expression, including any OR branches.
+    file_query = f"file: <{query or '*'}>"
     flags = EVERYTHING_REQUEST_FULL_PATH_AND_FILE_NAME | EVERYTHING_REQUEST_SIZE
-    v = sdk.get_version()
-    if v[0] >= 1 and v[1] >= 5:
-        flags |= EVERYTHING_REQUEST_FOLDER_SIZE
-
-    num_results = sdk.query_raw(
-        query,
-        sort_type=EVERYTHING_SORT_SIZE_DESCENDING if sort_by == "size" else None,
-        request_flags=flags,
-    )
-
-    if num_results == 0:
-        return ok({"query": query, "group_by": group_by, "sort_by": sort_by, "results": []})
+    try:
+        visible, total = sdk.query_raw(
+            file_query,
+            sort_type=(EVERYTHING_SORT_SIZE_DESCENDING if sort_by == "size"
+                       else EVERYTHING_SORT_PATH_ASCENDING),
+            request_flags=flags, max_results=STATS_SCAN_LIMIT,
+        )
+    except EverythingQueryError as exc:
+        return query_error(exc)
 
     counts = Counter()
     sizes = defaultdict(int)
+    labels = {}
     path_buf = ctypes.create_unicode_buffer(32768)
     size_val = ctypes.c_uint64()
-
-    # [BUGFIX] Original had return inside loop — fixed: collect all, then return
-    # [OPT] Cap scan at STATS_SCAN_LIMIT to prevent OOM on massive drives
-    process_limit = min(num_results, STATS_SCAN_LIMIT)
     scanned = 0
+    unknown_sizes = 0
+    unreadable_paths = 0
 
-    for i in range(process_limit):
-        sdk.lib.Everything_GetResultFullPathNameW(i, path_buf, 32768)
+    for i in range(min(visible, STATS_SCAN_LIMIT)):
+        length = sdk.lib.Everything_GetResultFullPathNameW(i, path_buf, len(path_buf))
+        if not length or length >= len(path_buf) or not path_buf.value:
+            unreadable_paths += 1
+            continue
         full_path = path_buf.value
-
         if group_by == "directory":
-            key = full_path.rsplit('\\', 1)[0] if '\\' in full_path else full_path
+            label = ntpath.dirname(full_path)
+            key = ntpath.normcase(label)
         else:
-            _, ext = os.path.splitext(full_path)
-            key = ext.lower() if ext else "(no ext)"
-
-        if sdk.lib.Everything_GetResultSize(i, ctypes.byref(size_val)):
-            s = size_val.value
-            if s != 0xFFFFFFFFFFFFFFFF:
-                sizes[key] += s
+            label = ntpath.splitext(full_path)[1].lower() or "(no ext)"
+            key = label
+        labels.setdefault(key, label)
         counts[key] += 1
+        if sdk.lib.Everything_GetResultSize(i, ctypes.byref(size_val)) and size_val.value != 0xFFFFFFFFFFFFFFFF:
+            sizes[key] += size_val.value
+        else:
+            unknown_sizes += 1
         scanned += 1
 
-    sorted_keys = sorted(
-        sizes.items() if sort_by == "size" else counts.items(),
-        key=lambda x: x[1],
-        reverse=True,
-    )
+    score = sizes if sort_by == "size" else counts
+    keys = sorted(counts, key=lambda key: (-score.get(key, 0), key))
+    results = [{
+        "label": labels[key],
+        "file_count": counts[key],
+        "total_size": format_size(sizes.get(key, 0)),
+        "total_size_bytes": sizes.get(key, 0),
+    } for key in keys[:limit]]
 
-    results = []
-    for key, _ in sorted_keys[:limit]:
-        results.append({
-            "label": key,
-            "file_count": counts[key],
-            "total_size": format_size(sizes[key]),
-            "total_size_bytes": sizes[key],
-        })
-
-    unique_groups = len(sorted_keys)
-
+    truncated_scan = total > scanned
+    ranking_complete = not truncated_scan and (sort_by != "size" or unknown_sizes == 0)
     return ok({
         "query": query,
         "group_by": group_by,
         "sort_by": sort_by,
-        "total_files_found": num_results,
+        "total_files_found": total,
         "scanned": scanned,
-        "truncated_scan": num_results > scanned,
-        "unique_groups_found": unique_groups,
-        "results_truncated": unique_groups > limit,
+        "scan_limit": STATS_SCAN_LIMIT,
+        "truncated_scan": truncated_scan,
+        "unreadable_paths": unreadable_paths,
+        "unknown_file_sizes": unknown_sizes,
+        "unique_groups_found": len(keys),
+        "results_truncated": len(keys) > limit,
+        "ranking_complete": ranking_complete,
+        "aggregation_scope": "direct_parent" if group_by == "directory" else "extension",
         "counting_tip": (
-            "'total_files_found' is the definitive count for this query. "
-            "No need to run 'everything_search' to verify — this number is authoritative. "
-            "If 'results_truncated' is false, the results list is complete — "
-            "few results means few matching groups, not a data quality issue."
+            "'total_files_found' is the complete matching file count from the index. "
+            "If 'ranking_complete' is false, the ranking is based only on the available "
+            "rows and sizes; narrow the query for a complete ranking."
         ),
-        "size_note": "Size reflects direct child files only, not recursive folder totals.",
+        "size_note": (
+            "Sums indexed file lengths, not allocated disk space. Directory sums contain "
+            "only matching files immediately inside each directory, not all its descendants. "
+            "Unknown file sizes are excluded."
+        ),
         "results": results,
     })
 
@@ -511,10 +533,14 @@ def get_engine_status():
         return err("Engine not running.")
     v = sdk.get_version()
     drives = []
-    for d in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-        if sdk.query_raw(f"folder:{d}:\\") > 0:
-            drives.append(f"{d}:")
-    total = sdk.query_raw("*")
+    try:
+        for d in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            _, count = sdk.query_raw(f"folder:{d}:\\", max_results=1)
+            if count > 0:
+                drives.append(f"{d}:")
+        _, total = sdk.query_raw("file:", max_results=1)
+    except EverythingQueryError as exc:
+        return query_error(exc)
     return ok({
         "version": f"{v[0]}.{v[1]}",
         "indexed_drives": drives,
@@ -606,7 +632,8 @@ TOOLS = [
         "description": (
             "FIRST CHOICE for any counting or aggregation task. "
             "Use this when the user asks: 'how many X files do I have?', "
-            "'which folder has the most files?', 'what file types take the most space?'. "
+            "'which folder has the most direct child files?', 'what file types take the most space?'. "
+            "A false 'ranking_complete' means group rankings are partial. "
             "The 'total_files_found' field in the response is the definitive count — "
             "do NOT follow up with 'everything_search' to verify it.\n"
             "MULTI-EXTENSION: call this tool once per extension and sum the results. "
@@ -628,7 +655,7 @@ TOOLS = [
                 "group_by": {
                     "type": "string",
                     "enum": ["directory", "extension"],
-                    "description": "'directory' groups by folder. 'extension' groups by file type.",
+                    "description": "'directory' groups by immediate parent (not recursive). 'extension' groups by file type.",
                     "default": "directory",
                 },
                 "sort_by": {
@@ -648,7 +675,7 @@ TOOLS = [
     {
         "name": "find_largest_folders",
         "description": (
-            "Find the folders taking the most disk space. "
+            "Rank directories by the file lengths of matching direct children, not recursive totals or allocated disk space. "
             "Use this when the user asks: 'what's eating my disk?', "
             "'which folders are largest?', 'help me free up space'."
         ),
@@ -674,7 +701,7 @@ TOOLS = [
     {
         "name": "find_most_files",
         "description": (
-            "Find folders containing the highest number of files. "
+            "Rank directories by the number of matching direct child files, not recursive totals. "
             "Use this when the user asks: 'where are files piling up?', "
             "'which folder has the most files?'."
         ),
@@ -764,7 +791,10 @@ def handle_request(request):
             send_json({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"content": [{"type": "text", "text": result}]},
+                "result": {
+                    "content": [{"type": "text", "text": result}],
+                    "isError": json.loads(result).get("status") == "error",
+                },
             })
 
         except Exception as e:
